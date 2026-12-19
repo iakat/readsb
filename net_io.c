@@ -560,6 +560,55 @@ static void checkServiceConnected(struct net_connector *con, int64_t now) {
     con->fail_counter = 0; // reset fail counter on successful connection
 }
 
+static void allIpsApply(struct net_connector *con, int64_t now) {
+    struct net_connector *ch;
+    for (ch = con->next; ch; ch = ch->next)
+        ch->active *= 2;
+    // only use the first address family so dual stack pods get one connection each
+    for (struct addrinfo *ai = con->addr_info; ai; ai = ai->ai_next) {
+        char ip[INET6_ADDRSTRLEN];
+        if (ai->ai_family != con->addr_info->ai_family || getnameinfo(ai->ai_addr, ai->ai_addrlen, ip, sizeof(ip), NULL, 0, NI_NUMERICHOST))
+            continue;
+        struct net_connector *idle = NULL;
+        for (ch = con->next; ch && strcmp(ch->target_ip, ip); ch = ch->next)
+            if (!ch->active && !ch->gai_request_in_progress)
+                idle = ch;
+        if (ch && ch->active) {
+            ch->active = 1;
+            continue;
+        }
+        if (!ch && !(ch = idle)) {
+            // never freed while running, closed clients may still point at it
+            ch = cmalloc(sizeof(*ch));
+            *ch = (struct net_connector) { .address = ch->target_ip, .address0 = ch->target_ip, .port = con->port, .port0 = con->port,
+                .protocol = con->protocol, .service = con->service, .uuid = con->uuid, .silent_fail = con->silent_fail,
+                .enable_uuid_ping = con->enable_uuid_ping, .next = con->next };
+            pthread_mutex_init(&ch->mutex, NULL);
+            con->next = ch;
+        }
+        if (strcmp(ch->target_ip, ip))
+            snprintf(ch->target_ip, sizeof(ch->target_ip), "%s", ip);
+        fprintf(stderr, "%s: %s port %s: adding %s\n", con->service->descr, con->address, con->port, ip);
+        ch->active = 1;
+        ch->try_addr = NULL;
+        ch->fail_counter = ch->backoff = 0;
+        ch->next_reconnect = now;
+    }
+    for (ch = con->next; ch; ch = ch->next) {
+        if (ch->active != 2)
+            continue;
+        fprintf(stderr, "%s: %s port %s: removing %s\n", con->service->descr, con->address, con->port, ch->target_ip);
+        ch->active = 0;
+        if (ch->connected) {
+            modesCloseClient(ch->c);
+        } else if (ch->connecting) {
+            epoll_ctl(Modes.net_epfd, EPOLL_CTL_DEL, ch->fd, &ch->dummyClient.epollEvent);
+            anetCloseSocket(ch->fd);
+            ch->connecting = 0;
+        }
+    }
+}
+
 // Initiate an outgoing connection.
 static void serviceConnect(struct net_connector *con, int64_t now) {
 
@@ -623,6 +672,9 @@ static void serviceConnect(struct net_connector *con, int64_t now) {
                 return;
             }
 
+            // all_ips: no such name means no addresses (headless service without ready pods)
+            if (con->all_ips && (con->gai_error == EAI_NONAME || con->gai_error == EAI_NODATA))
+                con->gai_error = 0;
             if (con->gai_error) {
                 if (!con->silent_fail) {
                     fprintf(stderr, "%s: Name resolution for %s failed: %s\n", con->service->descr, con->address, gai_strerror(con->gai_error));
@@ -634,6 +686,11 @@ static void serviceConnect(struct net_connector *con, int64_t now) {
             }
             con->lastResolve = now;
             // SUCCESS, we got the address info
+        }
+        if (con->all_ips) {
+            allIpsApply(con, now);
+            con->next_reconnect = now + Modes.net_connector_delay;
+            return;
         }
 
         // start with the first element of the linked list
@@ -737,6 +794,7 @@ static void serviceReconnectCallback(int64_t now) {
 
     for (int i = 0; i < Modes.net_connectors_count; i++) {
         struct net_connector *con = &Modes.net_connectors[i];
+tick:
         if (!con->connected) {
             // If we've exceeded our connect timeout, close connection.
             if (con->connecting && now >= con->connect_timeout) {
@@ -767,6 +825,9 @@ static void serviceReconnectCallback(int64_t now) {
                 modesCloseClient(c);
             }
         }
+        while ((con = con->next) && !con->active);
+        if (con)
+            goto tick;
     }
 }
 
@@ -6750,7 +6811,7 @@ static void *pthreadGetaddrinfo(void *param) {
     gai_hints.ai_canonname = NULL;
     gai_hints.ai_next = NULL;
 
-    if (con->use_addr && con->address1) {
+    if (con->use_addr && con->address1 && !con->all_ips) {
         con->address = con->address1;
         if (con->port1)
             con->port = con->port1;
@@ -6852,6 +6913,13 @@ void cleanupNetwork(void) {
         struct net_connector *con = &Modes.net_connectors[i];
         if (con->gai_request_in_progress) {
             pthread_join(con->thread, NULL);
+        }
+        for (struct net_connector *ch = con->next, *n; ch; ch = n) {
+            n = ch->next;
+            if (ch->gai_request_in_progress)
+                pthread_join(ch->thread, NULL);
+            freeaddrinfo(ch->addr_info);
+            sfree(ch);
         }
         sfree(con->connect_string);
         freeaddrinfo(con->addr_info);

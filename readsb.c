@@ -1537,6 +1537,11 @@ static int make_net_connector(char *arg) {
             continue; // don't increase m counter
         }
 
+        if (strcmp(token[k], "all_ips") == 0) {
+            con->all_ips = 1;
+            continue;
+        }
+
         if (strncmp(token[k], "uuid=", 5) == 0) {
             con->uuid = token[k] + 5;
             //fprintf(stderr, "con->uuid: %s\n", con->uuid);

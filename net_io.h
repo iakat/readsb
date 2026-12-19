@@ -190,6 +190,10 @@ struct net_connector
     struct client dummyClient; // client struct for epoll connection handling before we have a fully established connection
     int enable_uuid_ping;
     char *uuid;
+    int all_ips;
+    int active; // all_ips child: 1 active, 2 pending removal
+    struct net_connector *next; // all_ips children
+    char target_ip[INET6_ADDRSTRLEN];
 };
 
 // Common writer state for all output sockets of one type
